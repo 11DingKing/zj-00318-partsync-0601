@@ -1,0 +1,199 @@
+const Database = require('better-sqlite3');
+const path = require('path');
+
+const dbPath = path.join(__dirname, 'data', 'partsync.db');
+const db = new Database(dbPath);
+
+db.pragma('journal_mode = WAL');
+db.pragma('foreign_keys = ON');
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS suppliers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    contact TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS factories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    contact TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS purchase_requirements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    factory_id INTEGER NOT NULL,
+    part_name TEXT NOT NULL,
+    part_model TEXT NOT NULL,
+    category TEXT NOT NULL,
+    quantity INTEGER NOT NULL,
+    unit TEXT DEFAULT '台',
+    delivery_date TEXT NOT NULL,
+    status TEXT DEFAULT 'pending',
+    description TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (factory_id) REFERENCES factories(id)
+  );
+
+  CREATE TABLE IF NOT EXISTS quotations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    requirement_id INTEGER NOT NULL,
+    supplier_id INTEGER NOT NULL,
+    unit_price REAL NOT NULL,
+    total_price REAL NOT NULL,
+    delivery_cycle TEXT,
+    production_schedule TEXT,
+    status TEXT DEFAULT 'pending',
+    remark TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (requirement_id) REFERENCES purchase_requirements(id),
+    FOREIGN KEY (supplier_id) REFERENCES suppliers(id)
+  );
+
+  CREATE TABLE IF NOT EXISTS shipments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    quotation_id INTEGER NOT NULL,
+    requirement_id INTEGER NOT NULL,
+    supplier_id INTEGER NOT NULL,
+    batch_no TEXT NOT NULL,
+    quantity INTEGER NOT NULL,
+    shipped_date TEXT,
+    expected_arrival_date TEXT,
+    actual_arrival_date TEXT,
+    status TEXT DEFAULT 'shipped',
+    tracking_no TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (quotation_id) REFERENCES quotations(id),
+    FOREIGN KEY (requirement_id) REFERENCES purchase_requirements(id),
+    FOREIGN KEY (supplier_id) REFERENCES suppliers(id)
+  );
+
+  CREATE TABLE IF NOT EXISTS quality_inspections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shipment_id INTEGER NOT NULL,
+    requirement_id INTEGER NOT NULL,
+    inspector TEXT,
+    inspect_date TEXT,
+    qualified_quantity INTEGER DEFAULT 0,
+    unqualified_quantity INTEGER DEFAULT 0,
+    result TEXT DEFAULT 'pending',
+    defect_details TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (shipment_id) REFERENCES shipments(id),
+    FOREIGN KEY (requirement_id) REFERENCES purchase_requirements(id)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_req_status ON purchase_requirements(status);
+  CREATE INDEX IF NOT EXISTS idx_quo_req ON quotations(requirement_id);
+  CREATE INDEX IF NOT EXISTS idx_ship_req ON shipments(requirement_id);
+  CREATE INDEX IF NOT EXISTS idx_qi_ship ON quality_inspections(shipment_id);
+`);
+
+function initSeedData() {
+  const supplierCount = db.prepare('SELECT COUNT(*) as cnt FROM suppliers').get().cnt;
+  if (supplierCount > 0) return;
+
+  const insertSupplier = db.prepare(`
+    INSERT INTO suppliers (name, contact) VALUES (?, ?)
+  `);
+
+  const suppliers = [
+    ['苏州精工减速器有限公司', '张经理 13800138001'],
+    ['上海伺服电机科技', '李经理 13900139002'],
+    ['深圳传感技术有限公司', '王经理 13700137003'],
+    ['北京芯智微电子', '赵经理 13600136004'],
+  ];
+
+  suppliers.forEach(([name, contact]) => {
+    insertSupplier.run(name, contact);
+  });
+
+  const insertFactory = db.prepare(`
+    INSERT INTO factories (name, contact) VALUES (?, ?)
+  `);
+
+  const factories = [
+    ['南京整机制造总厂', '采购部 025-88888888'],
+  ];
+
+  factories.forEach(([name, contact]) => {
+    insertFactory.run(name, contact);
+  });
+
+  const insertRequirement = db.prepare(`
+    INSERT INTO purchase_requirements 
+    (factory_id, part_name, part_model, category, quantity, unit, delivery_date, status, description)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const requirements = [
+    [1, '行星减速器', 'PLF90-L1-10', '减速器', 50, '台', '2026-08-15', 'pending', '高精度行星减速器，用于机械臂关节'],
+    [1, '伺服电机', 'MS-130ST-M10025', '伺服电机', 30, '台', '2026-07-30', 'accepted', '1.5kW 伺服电机，带编码器'],
+    [1, '压力传感器', 'PT124G-210', '传感器', 100, '个', '2026-09-01', 'producing', '高温熔体压力传感器，量程0-30MPa'],
+    [1, 'PLC控制芯片', 'STM32F407ZGT6', '芯片', 200, '片', '2026-08-01', 'partial', 'ARM Cortex-M4 内核微控制器'],
+  ];
+
+  const reqIds = [];
+  requirements.forEach(req => {
+    const result = insertRequirement.run(...req);
+    reqIds.push(result.lastInsertRowid);
+  });
+
+  const insertQuotation = db.prepare(`
+    INSERT INTO quotations 
+    (requirement_id, supplier_id, unit_price, total_price, delivery_cycle, production_schedule, status, remark)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const quotations = [
+    [reqIds[0], 1, 1280.00, 64000.00, '30天', '第1-10天备料，第11-25天生产，第26-30天质检发货', 'pending', '可提供17%增值税发票'],
+    [reqIds[1], 2, 3500.00, 105000.00, '25天', '第1-5天备料，第6-20天组装，第21-25天调试发货', 'accepted', '已确认订单，正在排产'],
+    [reqIds[2], 3, 180.00, 18000.00, '45天', '第1-15天晶圆制造，第16-30天封装测试，第31-45天成品发货', 'accepted', '耐高温型，精度±0.5%'],
+    [reqIds[3], 4, 45.00, 9000.00, '20天', '第1-10天晶圆加工，第11-15天封装，第16-20天测试发货', 'accepted', '原装正品，质量保证'],
+  ];
+
+  const quoIds = [];
+  quotations.forEach(q => {
+    const result = insertQuotation.run(...q);
+    quoIds.push(result.lastInsertRowid);
+  });
+
+  const insertShipment = db.prepare(`
+    INSERT INTO shipments 
+    (quotation_id, requirement_id, supplier_id, batch_no, quantity, shipped_date, expected_arrival_date, actual_arrival_date, status, tracking_no)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const shipments = [
+    [quoIds[3], reqIds[3], 4, 'BATCH-20260601-001', 80, '2026-06-10', '2026-06-13', '2026-06-12', 'delivered', 'SF1234567890'],
+    [quoIds[3], reqIds[3], 4, 'BATCH-20260608-002', 60, '2026-06-15', '2026-06-18', null, 'transit', 'SF1234567891'],
+  ];
+
+  shipments.forEach(s => {
+    insertShipment.run(...s);
+  });
+
+  const insertInspection = db.prepare(`
+    INSERT INTO quality_inspections 
+    (shipment_id, requirement_id, inspector, inspect_date, qualified_quantity, unqualified_quantity, result, defect_details)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const inspections = [
+    [1, reqIds[3], '质检员-王工', '2026-06-13', 78, 2, 'qualified', '2片外观轻微划痕，不影响功能'],
+  ];
+
+  inspections.forEach(i => {
+    insertInspection.run(...i);
+  });
+
+  console.log('初始数据填充完成');
+}
+
+initSeedData();
+
+module.exports = db;
