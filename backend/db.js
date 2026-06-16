@@ -1,11 +1,11 @@
-const Database = require('better-sqlite3');
-const path = require('path');
+const Database = require("better-sqlite3");
+const path = require("path");
 
-const dbPath = path.join(__dirname, 'data', 'partsync.db');
+const dbPath = path.join(__dirname, "data", "partsync.db");
 const db = new Database(dbPath);
 
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+db.pragma("journal_mode = WAL");
+db.pragma("foreign_keys = ON");
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS suppliers (
@@ -87,14 +87,71 @@ db.exec(`
     FOREIGN KEY (requirement_id) REFERENCES purchase_requirements(id)
   );
 
+  CREATE TABLE IF NOT EXISTS supplier_evaluations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    requirement_id INTEGER NOT NULL,
+    quotation_id INTEGER NOT NULL,
+    supplier_id INTEGER NOT NULL,
+    factory_id INTEGER NOT NULL,
+    delivery_score INTEGER DEFAULT 0,
+    quality_score INTEGER DEFAULT 0,
+    response_score INTEGER DEFAULT 0,
+    overall_score REAL DEFAULT 0,
+    comment TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (requirement_id) REFERENCES purchase_requirements(id),
+    FOREIGN KEY (quotation_id) REFERENCES quotations(id),
+    FOREIGN KEY (supplier_id) REFERENCES suppliers(id),
+    FOREIGN KEY (factory_id) REFERENCES factories(id),
+    UNIQUE(requirement_id, supplier_id)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_eval_supplier ON supplier_evaluations(supplier_id);
+  CREATE INDEX IF NOT EXISTS idx_eval_req ON supplier_evaluations(requirement_id);
+
   CREATE INDEX IF NOT EXISTS idx_req_status ON purchase_requirements(status);
   CREATE INDEX IF NOT EXISTS idx_quo_req ON quotations(requirement_id);
   CREATE INDEX IF NOT EXISTS idx_ship_req ON shipments(requirement_id);
   CREATE INDEX IF NOT EXISTS idx_qi_ship ON quality_inspections(shipment_id);
 `);
 
+function upgradeDatabase() {
+  const columns = db.prepare("PRAGMA table_info(suppliers)").all();
+  const colNames = columns.map((c) => c.name);
+
+  if (!colNames.includes("credit_score")) {
+    db.prepare(
+      "ALTER TABLE suppliers ADD COLUMN credit_score REAL DEFAULT 0",
+    ).run();
+  }
+  if (!colNames.includes("evaluation_count")) {
+    db.prepare(
+      "ALTER TABLE suppliers ADD COLUMN evaluation_count INTEGER DEFAULT 0",
+    ).run();
+  }
+  if (!colNames.includes("avg_delivery_score")) {
+    db.prepare(
+      "ALTER TABLE suppliers ADD COLUMN avg_delivery_score REAL DEFAULT 0",
+    ).run();
+  }
+  if (!colNames.includes("avg_quality_score")) {
+    db.prepare(
+      "ALTER TABLE suppliers ADD COLUMN avg_quality_score REAL DEFAULT 0",
+    ).run();
+  }
+  if (!colNames.includes("avg_response_score")) {
+    db.prepare(
+      "ALTER TABLE suppliers ADD COLUMN avg_response_score REAL DEFAULT 0",
+    ).run();
+  }
+}
+
+upgradeDatabase();
+
 function initSeedData() {
-  const supplierCount = db.prepare('SELECT COUNT(*) as cnt FROM suppliers').get().cnt;
+  const supplierCount = db
+    .prepare("SELECT COUNT(*) as cnt FROM suppliers")
+    .get().cnt;
   if (supplierCount > 0) return;
 
   const insertSupplier = db.prepare(`
@@ -102,10 +159,10 @@ function initSeedData() {
   `);
 
   const suppliers = [
-    ['苏州精工减速器有限公司', '张经理 13800138001'],
-    ['上海伺服电机科技', '李经理 13900139002'],
-    ['深圳传感技术有限公司', '王经理 13700137003'],
-    ['北京芯智微电子', '赵经理 13600136004'],
+    ["苏州精工减速器有限公司", "张经理 13800138001"],
+    ["上海伺服电机科技", "李经理 13900139002"],
+    ["深圳传感技术有限公司", "王经理 13700137003"],
+    ["北京芯智微电子", "赵经理 13600136004"],
   ];
 
   suppliers.forEach(([name, contact]) => {
@@ -116,9 +173,7 @@ function initSeedData() {
     INSERT INTO factories (name, contact) VALUES (?, ?)
   `);
 
-  const factories = [
-    ['南京整机制造总厂', '采购部 025-88888888'],
-  ];
+  const factories = [["南京整机制造总厂", "采购部 025-88888888"]];
 
   factories.forEach(([name, contact]) => {
     insertFactory.run(name, contact);
@@ -131,14 +186,54 @@ function initSeedData() {
   `);
 
   const requirements = [
-    [1, '行星减速器', 'PLF90-L1-10', '减速器', 50, '台', '2026-08-15', 'pending', '高精度行星减速器，用于机械臂关节'],
-    [1, '伺服电机', 'MS-130ST-M10025', '伺服电机', 30, '台', '2026-07-30', 'accepted', '1.5kW 伺服电机，带编码器'],
-    [1, '压力传感器', 'PT124G-210', '传感器', 100, '个', '2026-09-01', 'producing', '高温熔体压力传感器，量程0-30MPa'],
-    [1, 'PLC控制芯片', 'STM32F407ZGT6', '芯片', 200, '片', '2026-08-01', 'partial', 'ARM Cortex-M4 内核微控制器'],
+    [
+      1,
+      "行星减速器",
+      "PLF90-L1-10",
+      "减速器",
+      50,
+      "台",
+      "2026-08-15",
+      "pending",
+      "高精度行星减速器，用于机械臂关节",
+    ],
+    [
+      1,
+      "伺服电机",
+      "MS-130ST-M10025",
+      "伺服电机",
+      30,
+      "台",
+      "2026-07-30",
+      "accepted",
+      "1.5kW 伺服电机，带编码器",
+    ],
+    [
+      1,
+      "压力传感器",
+      "PT124G-210",
+      "传感器",
+      100,
+      "个",
+      "2026-09-01",
+      "producing",
+      "高温熔体压力传感器，量程0-30MPa",
+    ],
+    [
+      1,
+      "PLC控制芯片",
+      "STM32F407ZGT6",
+      "芯片",
+      200,
+      "片",
+      "2026-08-01",
+      "partial",
+      "ARM Cortex-M4 内核微控制器",
+    ],
   ];
 
   const reqIds = [];
-  requirements.forEach(req => {
+  requirements.forEach((req) => {
     const result = insertRequirement.run(...req);
     reqIds.push(result.lastInsertRowid);
   });
@@ -150,14 +245,50 @@ function initSeedData() {
   `);
 
   const quotations = [
-    [reqIds[0], 1, 1280.00, 64000.00, '30天', '第1-10天备料，第11-25天生产，第26-30天质检发货', 'pending', '可提供17%增值税发票'],
-    [reqIds[1], 2, 3500.00, 105000.00, '25天', '第1-5天备料，第6-20天组装，第21-25天调试发货', 'accepted', '已确认订单，正在排产'],
-    [reqIds[2], 3, 180.00, 18000.00, '45天', '第1-15天晶圆制造，第16-30天封装测试，第31-45天成品发货', 'accepted', '耐高温型，精度±0.5%'],
-    [reqIds[3], 4, 45.00, 9000.00, '20天', '第1-10天晶圆加工，第11-15天封装，第16-20天测试发货', 'accepted', '原装正品，质量保证'],
+    [
+      reqIds[0],
+      1,
+      1280.0,
+      64000.0,
+      "30天",
+      "第1-10天备料，第11-25天生产，第26-30天质检发货",
+      "pending",
+      "可提供17%增值税发票",
+    ],
+    [
+      reqIds[1],
+      2,
+      3500.0,
+      105000.0,
+      "25天",
+      "第1-5天备料，第6-20天组装，第21-25天调试发货",
+      "accepted",
+      "已确认订单，正在排产",
+    ],
+    [
+      reqIds[2],
+      3,
+      180.0,
+      18000.0,
+      "45天",
+      "第1-15天晶圆制造，第16-30天封装测试，第31-45天成品发货",
+      "accepted",
+      "耐高温型，精度±0.5%",
+    ],
+    [
+      reqIds[3],
+      4,
+      45.0,
+      9000.0,
+      "20天",
+      "第1-10天晶圆加工，第11-15天封装，第16-20天测试发货",
+      "accepted",
+      "原装正品，质量保证",
+    ],
   ];
 
   const quoIds = [];
-  quotations.forEach(q => {
+  quotations.forEach((q) => {
     const result = insertQuotation.run(...q);
     quoIds.push(result.lastInsertRowid);
   });
@@ -169,11 +300,33 @@ function initSeedData() {
   `);
 
   const shipments = [
-    [quoIds[3], reqIds[3], 4, 'BATCH-20260601-001', 80, '2026-06-10', '2026-06-13', '2026-06-12', 'delivered', 'SF1234567890'],
-    [quoIds[3], reqIds[3], 4, 'BATCH-20260608-002', 60, '2026-06-15', '2026-06-18', null, 'transit', 'SF1234567891'],
+    [
+      quoIds[3],
+      reqIds[3],
+      4,
+      "BATCH-20260601-001",
+      80,
+      "2026-06-10",
+      "2026-06-13",
+      "2026-06-12",
+      "delivered",
+      "SF1234567890",
+    ],
+    [
+      quoIds[3],
+      reqIds[3],
+      4,
+      "BATCH-20260608-002",
+      60,
+      "2026-06-15",
+      "2026-06-18",
+      null,
+      "transit",
+      "SF1234567891",
+    ],
   ];
 
-  shipments.forEach(s => {
+  shipments.forEach((s) => {
     insertShipment.run(...s);
   });
 
@@ -184,16 +337,119 @@ function initSeedData() {
   `);
 
   const inspections = [
-    [1, reqIds[3], '质检员-王工', '2026-06-13', 78, 2, 'qualified', '2片外观轻微划痕，不影响功能'],
+    [
+      1,
+      reqIds[3],
+      "质检员-王工",
+      "2026-06-13",
+      78,
+      2,
+      "qualified",
+      "2片外观轻微划痕，不影响功能",
+    ],
   ];
 
-  inspections.forEach(i => {
+  inspections.forEach((i) => {
     insertInspection.run(...i);
   });
 
-  console.log('初始数据填充完成');
+  const insertEvaluation = db.prepare(`
+    INSERT INTO supplier_evaluations 
+    (requirement_id, quotation_id, supplier_id, factory_id, delivery_score, quality_score, response_score, overall_score, comment)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const evaluations = [
+    [
+      reqIds[3],
+      quoIds[3],
+      4,
+      1,
+      5,
+      4,
+      5,
+      4.7,
+      "芯片质量稳定，交期略提前，报价响应快，整体满意",
+    ],
+  ];
+
+  evaluations.forEach((e) => {
+    insertEvaluation.run(...e);
+  });
+
+  console.log("初始数据填充完成");
+}
+
+function recalculateSupplierCredit(supplierId) {
+  const evaluations = db
+    .prepare(
+      `
+    SELECT * FROM supplier_evaluations WHERE supplier_id = ?
+  `,
+    )
+    .all(supplierId);
+
+  if (evaluations.length === 0) {
+    db.prepare(
+      `
+      UPDATE suppliers 
+      SET credit_score = 0, evaluation_count = 0,
+          avg_delivery_score = 0, avg_quality_score = 0, avg_response_score = 0
+      WHERE id = ?
+    `,
+    ).run(supplierId);
+    return;
+  }
+
+  const totalDelivery = evaluations.reduce(
+    (sum, e) => sum + e.delivery_score,
+    0,
+  );
+  const totalQuality = evaluations.reduce((sum, e) => sum + e.quality_score, 0);
+  const totalResponse = evaluations.reduce(
+    (sum, e) => sum + e.response_score,
+    0,
+  );
+
+  const avgDelivery = totalDelivery / evaluations.length;
+  const avgQuality = totalQuality / evaluations.length;
+  const avgResponse = totalResponse / evaluations.length;
+
+  const creditScore = (
+    avgDelivery * 0.35 +
+    avgQuality * 0.4 +
+    avgResponse * 0.25
+  ).toFixed(2);
+
+  db.prepare(
+    `
+    UPDATE suppliers 
+    SET credit_score = ?, evaluation_count = ?,
+        avg_delivery_score = ?, avg_quality_score = ?, avg_response_score = ?
+    WHERE id = ?
+  `,
+  ).run(
+    creditScore,
+    evaluations.length,
+    avgDelivery.toFixed(2),
+    avgQuality.toFixed(2),
+    avgResponse.toFixed(2),
+    supplierId,
+  );
+
+  return creditScore;
+}
+
+function recalculateAllSupplierCredits() {
+  const suppliers = db.prepare("SELECT id FROM suppliers").all();
+  suppliers.forEach((s) => recalculateSupplierCredit(s.id));
 }
 
 initSeedData();
+recalculateAllSupplierCredits();
 
-module.exports = db;
+module.exports = {
+  db,
+  recalculateSupplierCredit,
+  recalculateAllSupplierCredits,
+};
