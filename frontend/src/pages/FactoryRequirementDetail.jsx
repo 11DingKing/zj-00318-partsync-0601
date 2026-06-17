@@ -314,7 +314,7 @@ function FactoryRequirementDetail() {
           <div className="section-title">到货进度</div>
           <div
             className="stats-grid"
-            style={{ gridTemplateColumns: "repeat(3, 1fr)" }}
+            style={{ gridTemplateColumns: "repeat(4, 1fr)" }}
           >
             <div className="stat-card blue">
               <div className="label">需求总数</div>
@@ -328,6 +328,14 @@ function FactoryRequirementDetail() {
                 {summary.shipped_quantity} {requirement.unit}
               </div>
             </div>
+            <div className="stat-card" style={{ background: "#fff7ed" }}>
+              <div className="label" style={{ color: "#ea580c" }}>
+                已到货
+              </div>
+              <div className="value" style={{ color: "#ea580c" }}>
+                {summary.delivered_quantity} {requirement.unit}
+              </div>
+            </div>
             <div className="stat-card green">
               <div className="label">质检合格</div>
               <div className="value">
@@ -335,13 +343,46 @@ function FactoryRequirementDetail() {
               </div>
             </div>
           </div>
-          <div className="progress-bar" style={{ height: "12px" }}>
-            <div
-              className="progress-bar-fill green"
-              style={{
-                width: `${Math.min(100, (summary.qualified_quantity / summary.total_quantity) * 100)}%`,
-              }}
-            />
+          <div style={{ display: "flex", gap: "16px", marginBottom: "4px" }}>
+            <div style={{ flex: 1 }}>
+              <div
+                style={{
+                  fontSize: "12px",
+                  color: "#6b7280",
+                  marginBottom: "4px",
+                }}
+              >
+                到货进度 {summary.delivered_quantity} / {summary.total_quantity}
+              </div>
+              <div className="progress-bar" style={{ height: "12px" }}>
+                <div
+                  className="progress-bar-fill"
+                  style={{
+                    width: `${Math.min(100, (summary.delivered_quantity / summary.total_quantity) * 100)}%`,
+                  }}
+                />
+              </div>
+            </div>
+            <div style={{ flex: 1 }}>
+              <div
+                style={{
+                  fontSize: "12px",
+                  color: "#6b7280",
+                  marginBottom: "4px",
+                }}
+              >
+                质检合格率 {summary.qualified_quantity} /{" "}
+                {summary.total_quantity}
+              </div>
+              <div className="progress-bar" style={{ height: "12px" }}>
+                <div
+                  className="progress-bar-fill green"
+                  style={{
+                    width: `${Math.min(100, (summary.qualified_quantity / summary.total_quantity) * 100)}%`,
+                  }}
+                />
+              </div>
+            </div>
           </div>
           <div
             style={{
@@ -351,9 +392,9 @@ function FactoryRequirementDetail() {
               textAlign: "right",
             }}
           >
-            完成度{" "}
+            到货完成度{" "}
             {(
-              (summary.qualified_quantity / summary.total_quantity) *
+              (summary.delivered_quantity / summary.total_quantity) *
               100
             ).toFixed(1)}
             %

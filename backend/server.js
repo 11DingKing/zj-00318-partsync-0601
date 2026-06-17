@@ -139,6 +139,7 @@ app.get("/api/requirements", (req, res) => {
     SELECT pr.*, f.name as factory_name,
       (SELECT COUNT(*) FROM quotations q WHERE q.requirement_id = pr.id) as quotation_count,
       (SELECT COALESCE(SUM(s.quantity), 0) FROM shipments s WHERE s.requirement_id = pr.id) as shipped_quantity,
+      (SELECT COALESCE(SUM(s.quantity), 0) FROM shipments s WHERE s.requirement_id = pr.id AND s.status = 'delivered') as delivered_quantity,
       (SELECT COALESCE(SUM(qi.qualified_quantity), 0) 
        FROM quality_inspections qi 
        JOIN shipments s ON qi.shipment_id = s.id 
@@ -239,6 +240,9 @@ app.get("/api/requirements/:id", (req, res) => {
     .all(id);
 
   const shippedQuantity = shipments.reduce((sum, s) => sum + s.quantity, 0);
+  const deliveredQuantity = shipments
+    .filter((s) => s.status === "delivered")
+    .reduce((sum, s) => sum + s.quantity, 0);
   const qualifiedQuantity = inspections.reduce(
     (sum, i) => sum + i.qualified_quantity,
     0,
@@ -268,6 +272,7 @@ app.get("/api/requirements/:id", (req, res) => {
     summary: {
       total_quantity: requirement.quantity,
       shipped_quantity: shippedQuantity,
+      delivered_quantity: deliveredQuantity,
       qualified_quantity: qualifiedQuantity,
       inspection_count: inspections.length,
       evaluation_count: evaluations.length,
@@ -591,7 +596,7 @@ app.post("/api/shipments", (req, res) => {
     ).run(requirement_id);
   } else if (totalShipped >= requirement.quantity) {
     db.prepare(
-      "UPDATE purchase_requirements SET status = 'partial', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      "UPDATE purchase_requirements SET status = 'completed', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
     ).run(requirement_id);
   }
 
@@ -610,6 +615,25 @@ app.post("/api/shipments/:id/receive", (req, res) => {
   db.prepare(
     "UPDATE shipments SET status = 'delivered', actual_arrival_date = ? WHERE id = ?",
   ).run(actual_arrival_date || new Date().toISOString().split("T")[0], id);
+
+  const requirement = db
+    .prepare("SELECT * FROM purchase_requirements WHERE id = ?")
+    .get(shipment.requirement_id);
+  const totalDelivered = db
+    .prepare(
+      "SELECT COALESCE(SUM(quantity), 0) as total FROM shipments WHERE requirement_id = ? AND status = 'delivered'",
+    )
+    .get(shipment.requirement_id).total;
+
+  if (totalDelivered > 0 && totalDelivered < requirement.quantity) {
+    db.prepare(
+      "UPDATE purchase_requirements SET status = 'partial', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+    ).run(shipment.requirement_id);
+  } else if (totalDelivered >= requirement.quantity) {
+    db.prepare(
+      "UPDATE purchase_requirements SET status = 'completed', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+    ).run(shipment.requirement_id);
+  }
 
   const updatedShipment = db
     .prepare("SELECT * FROM shipments WHERE id = ?")
