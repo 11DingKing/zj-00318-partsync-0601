@@ -87,4 +87,51 @@ export const api = {
   },
   getRequirementEvaluations: (requirementId) =>
     request(`/requirements/${requirementId}/evaluation`),
+
+  getReadySettlements: (factoryId) =>
+    request(`/settlements/ready${factoryId ? "?factory_id=" + factoryId : ""}`),
+  getSettlements: (params = {}) => {
+    const qs = new URLSearchParams(params).toString();
+    return request(`/settlements${qs ? "?" + qs : ""}`);
+  },
+  getSettlementDetail: (id) => request(`/settlements/${id}`),
+  generateSettlement: (data) =>
+    request("/settlements/generate", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  factoryConfirmSettlement: (id, remark = "") =>
+    request(`/settlements/${id}/factory-confirm`, {
+      method: "POST",
+      body: JSON.stringify({ remark }),
+    }),
+  supplierConfirmSettlement: (id, remark = "") =>
+    request(`/settlements/${id}/supplier-confirm`, {
+      method: "POST",
+      body: JSON.stringify({ remark }),
+    }),
+  disputeSettlement: (id, reason, operator = "supplier") =>
+    request(`/settlements/${id}/dispute`, {
+      method: "POST",
+      body: JSON.stringify({ reason, operator }),
+    }),
+  resolveDisputeSettlement: (id, remark = "", operator = "factory") =>
+    request(`/settlements/${id}/resolve-dispute`, {
+      method: "POST",
+      body: JSON.stringify({ remark, operator }),
+    }),
+  invoiceSettlement: (id, data) =>
+    request(`/settlements/${id}/invoice`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  paymentSettlement: (id, data) =>
+    request(`/settlements/${id}/payment`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  getSettlementStats: (params = {}) => {
+    const qs = new URLSearchParams(params).toString();
+    return request(`/settlements/stats/supplier-monthly${qs ? "?" + qs : ""}`);
+  },
 };

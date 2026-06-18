@@ -1026,6 +1026,727 @@ app.get("/api/requirements/:id/evaluation", (req, res) => {
   res.json(evaluations);
 });
 
+const SETTLEMENT_STATUS_MAP = {
+  pending: "待核对",
+  factory_confirmed: "整机厂已确认",
+  supplier_confirmed: "供应商已确认",
+  both_confirmed: "对账完成",
+  disputed: "异议挂起",
+  invoiced: "已开票",
+  payment_partial: "部分回款",
+  payment_done: "已结清",
+};
+
+function getSettlementStatusLabel(status) {
+  return SETTLEMENT_STATUS_MAP[status] || status;
+}
+
+const FLOW_ACTION_MAP = {
+  create: "生成对账单",
+  factory_confirm: "整机厂确认对账",
+  supplier_confirm: "供应商确认对账",
+  dispute: "发起异议",
+  resolve_dispute: "解决异议",
+  invoice: "开票登记",
+  payment: "回款登记",
+};
+
+function getFlowActionLabel(action) {
+  return FLOW_ACTION_MAP[action] || action;
+}
+
+app.get("/api/settlements/ready", (req, res) => {
+  const { factory_id } = req.query;
+  let factoryFilter = "";
+  const params = [];
+  if (factory_id) {
+    factoryFilter = " AND pr.factory_id = ?";
+    params.push(factory_id);
+  }
+
+  const sql = `
+    SELECT 
+      pr.id as requirement_id,
+      pr.factory_id,
+      pr.part_name,
+      pr.part_model,
+      pr.category,
+      pr.quantity as req_quantity,
+      pr.unit,
+      f.name as factory_name,
+      q.id as quotation_id,
+      q.supplier_id,
+      q.unit_price,
+      q.total_price as quotation_total,
+      s.name as supplier_name,
+      COALESCE(SUM(qi.qualified_quantity), 0) as qualified_quantity,
+      (COALESCE(SUM(qi.qualified_quantity), 0) * q.unit_price) as settlement_amount
+    FROM purchase_requirements pr
+    JOIN quotations q ON q.requirement_id = pr.id AND q.status = 'accepted'
+    JOIN suppliers s ON q.supplier_id = s.id
+    JOIN factories f ON pr.factory_id = f.id
+    JOIN shipments sh ON sh.quotation_id = q.id
+    JOIN quality_inspections qi ON qi.shipment_id = sh.id AND qi.result = 'qualified'
+    WHERE pr.status IN ('completed', 'partial')
+      AND NOT EXISTS (
+        SELECT 1 FROM settlements st 
+        WHERE st.requirement_id = pr.id AND st.quotation_id = q.id
+      )
+      ${factoryFilter}
+    GROUP BY pr.id, q.id
+    HAVING qualified_quantity > 0
+    ORDER BY pr.id DESC
+  `;
+
+  const readyList = db.prepare(sql).all(...params);
+  res.json(readyList);
+});
+
+app.get("/api/settlements", (req, res) => {
+  const { factory_id, supplier_id, status, requirement_id } = req.query;
+
+  let sql = `
+    SELECT st.*, 
+      pr.part_name, pr.part_model, pr.category, pr.quantity as req_quantity, pr.unit,
+      f.name as factory_name,
+      s.name as supplier_name,
+      COALESCE((SELECT SUM(si.invoice_amount) FROM settlement_invoices si WHERE si.settlement_id = st.id), 0) as invoiced_amount,
+      COALESCE((SELECT SUM(si.payment_amount) FROM settlement_invoices si WHERE si.settlement_id = st.id), 0) as paid_amount
+    FROM settlements st
+    LEFT JOIN purchase_requirements pr ON st.requirement_id = pr.id
+    LEFT JOIN factories f ON st.factory_id = f.id
+    LEFT JOIN suppliers s ON st.supplier_id = s.id
+    WHERE 1=1
+  `;
+
+  const params = [];
+
+  if (factory_id) {
+    sql += " AND st.factory_id = ?";
+    params.push(factory_id);
+  }
+  if (supplier_id) {
+    sql += " AND st.supplier_id = ?";
+    params.push(supplier_id);
+  }
+  if (status) {
+    sql += " AND st.status = ?";
+    params.push(status);
+  }
+  if (requirement_id) {
+    sql += " AND st.requirement_id = ?";
+    params.push(requirement_id);
+  }
+
+  sql += " ORDER BY st.id DESC";
+
+  const settlements = db.prepare(sql).all(...params);
+
+  const result = settlements.map((s) => ({
+    ...s,
+    status_label: getSettlementStatusLabel(s.status),
+    unpaid_amount: Math.max(0, s.total_amount - s.paid_amount),
+  }));
+
+  res.json(result);
+});
+
+app.get("/api/settlements/:id", (req, res) => {
+  const { id } = req.params;
+
+  const settlement = db
+    .prepare(
+      `
+    SELECT st.*, 
+      pr.part_name, pr.part_model, pr.category, pr.quantity as req_quantity, pr.unit, pr.delivery_date,
+      f.name as factory_name,
+      s.name as supplier_name, s.contact as supplier_contact
+    FROM settlements st
+    LEFT JOIN purchase_requirements pr ON st.requirement_id = pr.id
+    LEFT JOIN factories f ON st.factory_id = f.id
+    LEFT JOIN suppliers s ON st.supplier_id = s.id
+    WHERE st.id = ?
+  `,
+    )
+    .get(id);
+
+  if (!settlement) {
+    return res.status(404).json({ error: "对账单不存在" });
+  }
+
+  const flows = db
+    .prepare(
+      `
+    SELECT * FROM settlement_flows 
+    WHERE settlement_id = ? 
+    ORDER BY id ASC
+  `,
+    )
+    .all(id)
+    .map((f) => ({
+      ...f,
+      action_label: getFlowActionLabel(f.action_type),
+      operator_label: f.operator === "factory" ? "整机厂" : "供应商",
+    }));
+
+  const invoices = db
+    .prepare(
+      `
+    SELECT * FROM settlement_invoices 
+    WHERE settlement_id = ? 
+    ORDER BY id DESC
+  `,
+    )
+    .all(id);
+
+  const quotation = db
+    .prepare(
+      `
+    SELECT q.*,
+      (SELECT COALESCE(SUM(sh.quantity), 0) FROM shipments sh WHERE sh.quotation_id = q.id) as shipped_qty,
+      (SELECT COALESCE(SUM(qi.qualified_quantity), 0) 
+       FROM quality_inspections qi 
+       JOIN shipments sh ON qi.shipment_id = sh.id 
+       WHERE sh.quotation_id = q.id AND qi.result = 'qualified') as total_qualified_qty
+    FROM quotations q WHERE q.id = ?
+  `,
+    )
+    .get(settlement.quotation_id);
+
+  const totalInvoiced = invoices.reduce((sum, i) => sum + i.invoice_amount, 0);
+  const totalPaid = invoices.reduce((sum, i) => sum + i.payment_amount, 0);
+
+  res.json({
+    settlement: {
+      ...settlement,
+      status_label: getSettlementStatusLabel(settlement.status),
+    },
+    flows,
+    invoices,
+    quotation,
+    summary: {
+      total_amount: settlement.total_amount,
+      invoiced_amount: totalInvoiced,
+      paid_amount: totalPaid,
+      unpaid_amount: Math.max(0, settlement.total_amount - totalPaid),
+      uninvoiced_amount: Math.max(0, settlement.total_amount - totalInvoiced),
+    },
+  });
+});
+
+app.post("/api/settlements/generate", (req, res) => {
+  const { requirement_id, quotation_id } = req.body;
+
+  if (!requirement_id || !quotation_id) {
+    return res.status(400).json({ error: "缺少必填参数" });
+  }
+
+  const existing = db
+    .prepare(
+      "SELECT * FROM settlements WHERE requirement_id = ? AND quotation_id = ?",
+    )
+    .get(requirement_id, quotation_id);
+
+  if (existing) {
+    return res.status(400).json({ error: "该需求和报价已存在对账单" });
+  }
+
+  const detail = db
+    .prepare(
+      `
+    SELECT 
+      pr.factory_id,
+      q.supplier_id,
+      q.unit_price,
+      COALESCE(SUM(qi.qualified_quantity), 0) as qualified_quantity
+    FROM quotations q
+    JOIN purchase_requirements pr ON q.requirement_id = pr.id
+    JOIN shipments sh ON sh.quotation_id = q.id
+    LEFT JOIN quality_inspections qi ON qi.shipment_id = sh.id AND qi.result = 'qualified'
+    WHERE q.requirement_id = ? AND q.id = ?
+    GROUP BY q.id
+  `,
+    )
+    .get(requirement_id, quotation_id);
+
+  if (!detail || detail.qualified_quantity <= 0) {
+    return res
+      .status(400)
+      .json({ error: "暂无可结算的质检合格数量，无法生成对账单" });
+  }
+
+  const today = new Date().toISOString().split("T")[0].replace(/-/g, "");
+  const countRow = db
+    .prepare(
+      "SELECT COUNT(*) as cnt FROM settlements WHERE DATE(created_at) = DATE('now')",
+    )
+    .get();
+  const seqNo = String(countRow.cnt + 1).padStart(4, "0");
+  const settlementNo = `DZ-${today}-${seqNo}`;
+
+  const totalAmount = Number(
+    (detail.qualified_quantity * detail.unit_price).toFixed(2),
+  );
+
+  const tx = db.transaction(() => {
+    const result = db
+      .prepare(
+        `
+      INSERT INTO settlements 
+      (requirement_id, quotation_id, supplier_id, factory_id, settlement_no,
+       qualified_quantity, unit_price, total_amount, status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+    `,
+      )
+      .run(
+        requirement_id,
+        quotation_id,
+        detail.supplier_id,
+        detail.factory_id,
+        settlementNo,
+        detail.qualified_quantity,
+        detail.unit_price,
+        totalAmount,
+      );
+
+    db.prepare(
+      "INSERT INTO settlement_flows (settlement_id, action_type, operator, remark) VALUES (?, 'create', 'factory', '系统根据质检合格数量自动生成对账单')",
+    ).run(result.lastInsertRowid);
+
+    return result.lastInsertRowid;
+  });
+
+  const newId = tx();
+
+  const newSettlement = db
+    .prepare(
+      `
+    SELECT st.*, pr.part_name, s.name as supplier_name, f.name as factory_name
+    FROM settlements st
+    LEFT JOIN purchase_requirements pr ON st.requirement_id = pr.id
+    LEFT JOIN suppliers s ON st.supplier_id = s.id
+    LEFT JOIN factories f ON st.factory_id = f.id
+    WHERE st.id = ?
+  `,
+    )
+    .get(newId);
+
+  res.status(201).json({
+    ...newSettlement,
+    status_label: getSettlementStatusLabel(newSettlement.status),
+  });
+});
+
+app.post("/api/settlements/:id/factory-confirm", (req, res) => {
+  const { id } = req.params;
+  const { remark = "" } = req.body;
+
+  const settlement = db
+    .prepare("SELECT * FROM settlements WHERE id = ?")
+    .get(id);
+  if (!settlement) {
+    return res.status(404).json({ error: "对账单不存在" });
+  }
+
+  if (!["pending", "supplier_confirmed"].includes(settlement.status)) {
+    return res.status(400).json({ error: "当前状态不允许整机厂确认" });
+  }
+
+  const tx = db.transaction(() => {
+    let newStatus = "factory_confirmed";
+    if (settlement.status === "supplier_confirmed") {
+      newStatus = "both_confirmed";
+    }
+    db.prepare(
+      "UPDATE settlements SET status = ?, factory_remark = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+    ).run(newStatus, remark, id);
+
+    db.prepare(
+      "INSERT INTO settlement_flows (settlement_id, action_type, operator, remark) VALUES (?, 'factory_confirm', 'factory', ?)",
+    ).run(id, remark || "整机厂已确认对账无误");
+
+    return newStatus;
+  });
+
+  const newStatus = tx();
+
+  const updated = db.prepare("SELECT * FROM settlements WHERE id = ?").get(id);
+  res.json({
+    ...updated,
+    status_label: getSettlementStatusLabel(updated.status),
+  });
+});
+
+app.post("/api/settlements/:id/supplier-confirm", (req, res) => {
+  const { id } = req.params;
+  const { remark = "" } = req.body;
+
+  const settlement = db
+    .prepare("SELECT * FROM settlements WHERE id = ?")
+    .get(id);
+  if (!settlement) {
+    return res.status(404).json({ error: "对账单不存在" });
+  }
+
+  if (!["pending", "factory_confirmed"].includes(settlement.status)) {
+    return res.status(400).json({ error: "当前状态不允许供应商确认" });
+  }
+
+  const tx = db.transaction(() => {
+    let newStatus = "supplier_confirmed";
+    if (settlement.status === "factory_confirmed") {
+      newStatus = "both_confirmed";
+    }
+    db.prepare(
+      "UPDATE settlements SET status = ?, supplier_remark = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+    ).run(newStatus, remark, id);
+
+    db.prepare(
+      "INSERT INTO settlement_flows (settlement_id, action_type, operator, remark) VALUES (?, 'supplier_confirm', 'supplier', ?)",
+    ).run(id, remark || "供应商已确认对账无误");
+
+    return newStatus;
+  });
+
+  tx();
+
+  const updated = db.prepare("SELECT * FROM settlements WHERE id = ?").get(id);
+  res.json({
+    ...updated,
+    status_label: getSettlementStatusLabel(updated.status),
+  });
+});
+
+app.post("/api/settlements/:id/dispute", (req, res) => {
+  const { id } = req.params;
+  const { reason = "", operator = "supplier" } = req.body;
+
+  const settlement = db
+    .prepare("SELECT * FROM settlements WHERE id = ?")
+    .get(id);
+  if (!settlement) {
+    return res.status(404).json({ error: "对账单不存在" });
+  }
+
+  if (settlement.status === "disputed") {
+    return res.status(400).json({ error: "对账单已处于异议状态" });
+  }
+
+  if (settlement.status === "payment_done") {
+    return res.status(400).json({ error: "已结清的对账单不能发起异议" });
+  }
+
+  if (!reason || reason.trim().length < 5) {
+    return res.status(400).json({ error: "请填写异议原因（至少5个字）" });
+  }
+
+  const tx = db.transaction(() => {
+    db.prepare(
+      "UPDATE settlements SET status = 'disputed', dispute_reason = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+    ).run(reason, id);
+
+    db.prepare(
+      "INSERT INTO settlement_flows (settlement_id, action_type, operator, remark) VALUES (?, 'dispute', ?, ?)",
+    ).run(id, operator, `发起异议：${reason}`);
+  });
+
+  tx();
+
+  const updated = db.prepare("SELECT * FROM settlements WHERE id = ?").get(id);
+  res.json({
+    ...updated,
+    status_label: getSettlementStatusLabel(updated.status),
+  });
+});
+
+app.post("/api/settlements/:id/resolve-dispute", (req, res) => {
+  const { id } = req.params;
+  const { remark = "", operator = "factory" } = req.body;
+
+  const settlement = db
+    .prepare("SELECT * FROM settlements WHERE id = ?")
+    .get(id);
+  if (!settlement) {
+    return res.status(404).json({ error: "对账单不存在" });
+  }
+
+  if (settlement.status !== "disputed") {
+    return res.status(400).json({ error: "对账单不处于异议状态" });
+  }
+
+  const tx = db.transaction(() => {
+    db.prepare(
+      "UPDATE settlements SET status = 'pending', dispute_reason = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+    ).run(id);
+
+    db.prepare(
+      "INSERT INTO settlement_flows (settlement_id, action_type, operator, remark) VALUES (?, 'resolve_dispute', ?, ?)",
+    ).run(id, operator, remark || "异议已解决，重新进入核对流程");
+  });
+
+  tx();
+
+  const updated = db.prepare("SELECT * FROM settlements WHERE id = ?").get(id);
+  res.json({
+    ...updated,
+    status_label: getSettlementStatusLabel(updated.status),
+  });
+});
+
+app.post("/api/settlements/:id/invoice", (req, res) => {
+  const { id } = req.params;
+  const { invoice_no, invoice_date, invoice_amount, remark = "" } = req.body;
+
+  const settlement = db
+    .prepare("SELECT * FROM settlements WHERE id = ?")
+    .get(id);
+  if (!settlement) {
+    return res.status(404).json({ error: "对账单不存在" });
+  }
+
+  if (
+    !["both_confirmed", "invoiced", "payment_partial", "payment_done"].includes(
+      settlement.status,
+    )
+  ) {
+    return res.status(400).json({ error: "对账完成后才能开票" });
+  }
+
+  if (!invoice_no || !invoice_amount) {
+    return res.status(400).json({ error: "请填写发票号和开票金额" });
+  }
+
+  const tx = db.transaction(() => {
+    db.prepare(
+      `
+      INSERT INTO settlement_invoices 
+      (settlement_id, invoice_no, invoice_date, invoice_amount, invoice_status)
+      VALUES (?, ?, ?, ?, 'issued')
+    `,
+    ).run(
+      id,
+      invoice_no,
+      invoice_date || new Date().toISOString().split("T")[0],
+      invoice_amount,
+    );
+
+    const totalInvoiced = db
+      .prepare(
+        "SELECT COALESCE(SUM(invoice_amount), 0) as total FROM settlement_invoices WHERE settlement_id = ?",
+      )
+      .get(id).total;
+
+    let newStatus = settlement.status;
+    if (settlement.status === "both_confirmed") {
+      newStatus = "invoiced";
+    }
+
+    if (newStatus !== settlement.status) {
+      db.prepare(
+        "UPDATE settlements SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      ).run(newStatus, id);
+    }
+
+    db.prepare(
+      "INSERT INTO settlement_flows (settlement_id, action_type, operator, remark) VALUES (?, 'invoice', 'supplier', ?)",
+    ).run(
+      id,
+      remark || `开票登记：发票号${invoice_no}，金额¥${invoice_amount}`,
+    );
+  });
+
+  tx();
+
+  const updated = db.prepare("SELECT * FROM settlements WHERE id = ?").get(id);
+  res.json({
+    ...updated,
+    status_label: getSettlementStatusLabel(updated.status),
+  });
+});
+
+app.post("/api/settlements/:id/payment", (req, res) => {
+  const { id } = req.params;
+  const { payment_date, payment_amount, remark = "", invoice_id } = req.body;
+
+  const settlement = db
+    .prepare("SELECT * FROM settlements WHERE id = ?")
+    .get(id);
+  if (!settlement) {
+    return res.status(404).json({ error: "对账单不存在" });
+  }
+
+  if (
+    !["invoiced", "payment_partial", "payment_done"].includes(settlement.status)
+  ) {
+    return res.status(400).json({ error: "开票后才能登记回款" });
+  }
+
+  if (!payment_amount) {
+    return res.status(400).json({ error: "请填写回款金额" });
+  }
+
+  const tx = db.transaction(() => {
+    if (invoice_id) {
+      const inv = db
+        .prepare("SELECT * FROM settlement_invoices WHERE id = ?")
+        .get(invoice_id);
+      if (inv && inv.settlement_id === Number(id)) {
+        const newPaid = Number(
+          (inv.payment_amount + Number(payment_amount)).toFixed(2),
+        );
+        let pStatus = "partial";
+        if (newPaid >= inv.invoice_amount) {
+          pStatus = "paid";
+        }
+        db.prepare(
+          "UPDATE settlement_invoices SET payment_date = ?, payment_amount = ?, payment_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        ).run(
+          payment_date || new Date().toISOString().split("T")[0],
+          newPaid,
+          pStatus,
+          invoice_id,
+        );
+      }
+    } else {
+      db.prepare(
+        `
+        INSERT INTO settlement_invoices 
+        (settlement_id, payment_date, payment_amount, payment_status)
+        VALUES (?, ?, ?, 'partial')
+      `,
+      ).run(
+        id,
+        payment_date || new Date().toISOString().split("T")[0],
+        payment_amount,
+      );
+    }
+
+    const totalPaid = db
+      .prepare(
+        "SELECT COALESCE(SUM(payment_amount), 0) as total FROM settlement_invoices WHERE settlement_id = ?",
+      )
+      .get(id).total;
+
+    let newStatus = settlement.status;
+    if (totalPaid >= settlement.total_amount) {
+      newStatus = "payment_done";
+    } else if (totalPaid > 0) {
+      newStatus = "payment_partial";
+    }
+
+    if (newStatus !== settlement.status) {
+      db.prepare(
+        "UPDATE settlements SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      ).run(newStatus, id);
+    }
+
+    db.prepare(
+      "INSERT INTO settlement_flows (settlement_id, action_type, operator, remark) VALUES (?, 'payment', 'factory', ?)",
+    ).run(id, remark || `回款登记：金额¥${payment_amount}`);
+  });
+
+  tx();
+
+  const updated = db.prepare("SELECT * FROM settlements WHERE id = ?").get(id);
+  res.json({
+    ...updated,
+    status_label: getSettlementStatusLabel(updated.status),
+  });
+});
+
+app.get("/api/settlements/stats/supplier-monthly", (req, res) => {
+  const { supplier_id, factory_id, year, month } = req.query;
+
+  let whereSql = "WHERE 1=1";
+  const params = [];
+
+  if (supplier_id) {
+    whereSql += " AND st.supplier_id = ?";
+    params.push(supplier_id);
+  }
+  if (factory_id) {
+    whereSql += " AND st.factory_id = ?";
+    params.push(factory_id);
+  }
+  if (year && month) {
+    whereSql +=
+      " AND strftime('%Y', st.created_at) = ? AND strftime('%m', st.created_at) = ?";
+    params.push(year, String(month).padStart(2, "0"));
+  } else if (year) {
+    whereSql += " AND strftime('%Y', st.created_at) = ?";
+    params.push(year);
+  }
+
+  const bySupplierMonth = db
+    .prepare(
+      `
+    SELECT 
+      st.supplier_id,
+      s.name as supplier_name,
+      strftime('%Y', st.created_at) as year,
+      strftime('%m', st.created_at) as month,
+      COUNT(*) as settlement_count,
+      SUM(st.total_amount) as total_settlement,
+      COALESCE(SUM(si.payment_amount), 0) as total_paid,
+      SUM(st.total_amount) - COALESCE(SUM(si.payment_amount), 0) as total_unpaid
+    FROM settlements st
+    LEFT JOIN suppliers s ON st.supplier_id = s.id
+    LEFT JOIN settlement_invoices si ON si.settlement_id = st.id
+    ${whereSql}
+    GROUP BY st.supplier_id, strftime('%Y-%m', st.created_at)
+    ORDER BY year DESC, month DESC, st.supplier_id ASC
+  `,
+    )
+    .all(...params);
+
+  const totals = db
+    .prepare(
+      `
+    SELECT 
+      COUNT(DISTINCT st.id) as total_count,
+      SUM(st.total_amount) as total_settlement,
+      COALESCE(SUM(DISTINCT 
+        (SELECT COALESCE(SUM(payment_amount), 0) FROM settlement_invoices WHERE settlement_id = st.id)
+      ), 0) as total_paid
+    FROM settlements st
+    ${whereSql}
+  `,
+    )
+    .get(...params);
+
+  res.json({
+    list: bySupplierMonth.map((row) => ({
+      ...row,
+      period: `${row.year}年${row.month}月`,
+      total_unpaid: Math.max(0, row.total_unpaid),
+      pay_progress:
+        row.total_settlement > 0
+          ? Math.min(
+              100,
+              Number(
+                ((row.total_paid / row.total_settlement) * 100).toFixed(1),
+              ),
+            )
+          : 0,
+    })),
+    totals: {
+      ...totals,
+      total_unpaid: Math.max(0, totals.total_settlement - totals.total_paid),
+      pay_progress:
+        totals.total_settlement > 0
+          ? Math.min(
+              100,
+              Number(
+                ((totals.total_paid / totals.total_settlement) * 100).toFixed(
+                  1,
+                ),
+              ),
+            )
+          : 0,
+    },
+  });
+});
+
 app.listen(PORT, () => {
   console.log(`服务器运行在 http://localhost:${PORT}`);
 });

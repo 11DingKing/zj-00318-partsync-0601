@@ -113,6 +113,59 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_quo_req ON quotations(requirement_id);
   CREATE INDEX IF NOT EXISTS idx_ship_req ON shipments(requirement_id);
   CREATE INDEX IF NOT EXISTS idx_qi_ship ON quality_inspections(shipment_id);
+
+  CREATE TABLE IF NOT EXISTS settlements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    requirement_id INTEGER NOT NULL,
+    quotation_id INTEGER NOT NULL,
+    supplier_id INTEGER NOT NULL,
+    factory_id INTEGER NOT NULL,
+    settlement_no TEXT NOT NULL UNIQUE,
+    qualified_quantity INTEGER DEFAULT 0,
+    unit_price REAL DEFAULT 0,
+    total_amount REAL DEFAULT 0,
+    status TEXT DEFAULT 'pending',
+    factory_remark TEXT,
+    supplier_remark TEXT,
+    dispute_reason TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (requirement_id) REFERENCES purchase_requirements(id),
+    FOREIGN KEY (quotation_id) REFERENCES quotations(id),
+    FOREIGN KEY (supplier_id) REFERENCES suppliers(id),
+    FOREIGN KEY (factory_id) REFERENCES factories(id)
+  );
+
+  CREATE TABLE IF NOT EXISTS settlement_flows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    settlement_id INTEGER NOT NULL,
+    action_type TEXT NOT NULL,
+    operator TEXT NOT NULL,
+    remark TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (settlement_id) REFERENCES settlements(id)
+  );
+
+  CREATE TABLE IF NOT EXISTS settlement_invoices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    settlement_id INTEGER NOT NULL,
+    invoice_no TEXT,
+    invoice_date TEXT,
+    invoice_amount REAL DEFAULT 0,
+    invoice_status TEXT DEFAULT 'unissued',
+    payment_date TEXT,
+    payment_amount REAL DEFAULT 0,
+    payment_status TEXT DEFAULT 'unpaid',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (settlement_id) REFERENCES settlements(id)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_settlement_supplier ON settlements(supplier_id);
+  CREATE INDEX IF NOT EXISTS idx_settlement_factory ON settlements(factory_id);
+  CREATE INDEX IF NOT EXISTS idx_settlement_status ON settlements(status);
+  CREATE INDEX IF NOT EXISTS idx_settlement_flow ON settlement_flows(settlement_id);
+  CREATE INDEX IF NOT EXISTS idx_settlement_invoice ON settlement_invoices(settlement_id);
 `);
 
 function upgradeDatabase() {
@@ -376,6 +429,141 @@ function initSeedData() {
   evaluations.forEach((e) => {
     insertEvaluation.run(...e);
   });
+
+  const insertSettlement = db.prepare(`
+    INSERT INTO settlements 
+    (requirement_id, quotation_id, supplier_id, factory_id, settlement_no, 
+     qualified_quantity, unit_price, total_amount, status, 
+     factory_remark, supplier_remark, dispute_reason)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const insertSettlementFlow = db.prepare(`
+    INSERT INTO settlement_flows (settlement_id, action_type, operator, remark)
+    VALUES (?, ?, ?, ?)
+  `);
+
+  const insertSettlementInvoice = db.prepare(`
+    INSERT INTO settlement_invoices 
+    (settlement_id, invoice_no, invoice_date, invoice_amount, invoice_status,
+     payment_date, payment_amount, payment_status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const settlements = [
+    [
+      reqIds[3],
+      quoIds[3],
+      4,
+      1,
+      "DZ-20260615-0001",
+      78,
+      45.0,
+      3510.0,
+      "supplier_confirmed",
+      null,
+      "数量核对无误，等待开票",
+      null,
+    ],
+    [
+      reqIds[1],
+      quoIds[1],
+      2,
+      1,
+      "DZ-20260610-0002",
+      30,
+      3500.0,
+      105000.0,
+      "both_confirmed",
+      "已确认对账，已收到发票",
+      "已确认对账",
+      null,
+    ],
+    [
+      reqIds[2],
+      quoIds[2],
+      3,
+      1,
+      "DZ-20260612-0003",
+      50,
+      180.0,
+      9000.0,
+      "disputed",
+      null,
+      null,
+      "质检合格数量与我方发货数量不符，待核实",
+    ],
+    [
+      reqIds[1],
+      quoIds[1],
+      2,
+      1,
+      "DZ-20260520-0004",
+      25,
+      3500.0,
+      87500.0,
+      "payment_partial",
+      "已付50%，尾款待付",
+      "已收到部分款项",
+      null,
+    ],
+  ];
+
+  const settlementIds = [];
+  settlements.forEach((s) => {
+    const result = insertSettlement.run(...s);
+    settlementIds.push(result.lastInsertRowid);
+  });
+
+  const flows = [
+    [settlementIds[0], "create", "factory", "系统自动生成对账单"],
+    [settlementIds[0], "factory_confirm", "factory", "整机厂核对无误，已确认"],
+    [
+      settlementIds[0],
+      "supplier_confirm",
+      "supplier",
+      "供应商核对无误，已确认",
+    ],
+    [settlementIds[1], "create", "factory", "系统自动生成对账单"],
+    [settlementIds[1], "factory_confirm", "factory", "整机厂确认对账"],
+    [settlementIds[1], "supplier_confirm", "supplier", "供应商确认对账"],
+    [settlementIds[1], "invoice", "supplier", "已开具增值税专用发票"],
+    [settlementIds[2], "create", "factory", "系统自动生成对账单"],
+    [settlementIds[2], "factory_confirm", "factory", "整机厂确认对账"],
+    [settlementIds[2], "dispute", "supplier", "供应商发起异议"],
+    [settlementIds[3], "create", "factory", "系统自动生成对账单"],
+    [settlementIds[3], "factory_confirm", "factory", "整机厂确认对账"],
+    [settlementIds[3], "supplier_confirm", "supplier", "供应商确认对账"],
+    [settlementIds[3], "invoice", "supplier", "已开具发票"],
+    [settlementIds[3], "payment", "factory", "已支付50%货款"],
+  ];
+
+  flows.forEach((f) => insertSettlementFlow.run(...f));
+
+  const invoices = [
+    [
+      settlementIds[1],
+      "FP-20260612-0001",
+      "2026-06-12",
+      105000.0,
+      "issued",
+      "2026-06-15",
+      105000.0,
+      "paid",
+    ],
+    [
+      settlementIds[3],
+      "FP-20260525-0002",
+      "2026-05-25",
+      87500.0,
+      "issued",
+      "2026-06-01",
+      43750.0,
+      "partial",
+    ],
+  ];
+
+  invoices.forEach((i) => insertSettlementInvoice.run(...i));
 
   console.log("初始数据填充完成");
 }
